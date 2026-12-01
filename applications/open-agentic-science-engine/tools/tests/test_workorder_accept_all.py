@@ -162,11 +162,51 @@ def test_accept_single_validation_failed_skipped(tmp_path):
     assert "override" in result["detail"] or "fix" in result["detail"]
 
 
-def test_accept_single_mechanically_validated_accepted(tmp_path):
-    """WO already at mechanically_validated transitions to scientifically_accepted."""
+def _write_validate2(
+    project: Path,
+    wo_id: str = "WO-001",
+    revision: int = 1,
+    *,
+    result: str = "pass",
+    reviewer_role: str = "scientific-reviewer",
+) -> Path:
+    """Write an independent Phase-2 validation (validate_2) record."""
+    rec = {
+        "work_order_id": wo_id,
+        "work_order_revision": revision,
+        "run_id": None,
+        "validated_at": "2026-01-02T00:00:00Z",
+        "result": result,
+        "checks": [{"name": "independent_reanalysis", "result": result}],
+        "phase": "validate_2",
+        "reviewer_role": reviewer_role,
+    }
+    return controlstore.write_record(
+        project, "validation", f"{wo_id}-r{revision}-v2", rec
+    )
+
+
+def test_accept_single_mechanically_validated_blocked_without_validate2(tmp_path):
+    """WO at mechanically_validated stays pending without independent validate_2 (#348)."""
     project = _make_project(tmp_path)
     record = _make_wo_record("WO-001", state="mechanically_validated")
     _write_wo(project, record)
+
+    result = _try_accept_single(project, record)
+    assert result["outcome"] == "pending_scientific_review"
+    assert result["id"] == "WO-001"
+
+    # Verify the record was NOT promoted to scientifically_accepted.
+    updated = controlstore.read_record(project, "work-order", "WO-001-r1")
+    assert updated["state"] == "mechanically_validated"
+
+
+def test_accept_single_mechanically_validated_accepted_with_validate2(tmp_path):
+    """WO at mechanically_validated with independent validate_2 transitions to scientifically_accepted."""
+    project = _make_project(tmp_path)
+    record = _make_wo_record("WO-001", state="mechanically_validated")
+    _write_wo(project, record)
+    _write_validate2(project, "WO-001", 1)
 
     result = _try_accept_single(project, record)
     assert result["outcome"] == "pass"
@@ -178,10 +218,11 @@ def test_accept_single_mechanically_validated_accepted(tmp_path):
 
 
 def test_accept_single_committed_with_passing_validation(tmp_path):
-    """WO at committed walks through chain and gets accepted when validation passes."""
+    """WO at committed walks through chain and gets accepted when both mechanical + validate_2 pass."""
     project = _make_project(tmp_path)
     record = _make_wo_record("WO-001", state="committed")
     _write_wo(project, record)
+    _write_validate2(project, "WO-001", 1)
 
     # Mock _perform_validation to return a passing result.
     mock_checks = [
@@ -199,16 +240,15 @@ def test_accept_single_committed_with_passing_validation(tmp_path):
         "mechanically_validated",  # val_to
     )
 
+    def _fake_perform_validation(root, wo_id):
+        _write_wo(root, mock_wo_record)
+        return mock_return
+
     with mock.patch(
-        "oase.commands.workorder._try_accept_single.__module__",
-        create=True,
+        "oase.commands.validate._perform_validation",
+        side_effect=_fake_perform_validation,
     ):
-        # We need to mock the validate import inside _try_accept_single.
-        with mock.patch(
-            "oase.commands.validate._perform_validation",
-            return_value=mock_return,
-        ):
-            result = _try_accept_single(project, record)
+        result = _try_accept_single(project, record)
 
     assert result["outcome"] == "pass"
     assert result["id"] == "WO-001"

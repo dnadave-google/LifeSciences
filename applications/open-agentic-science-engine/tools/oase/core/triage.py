@@ -150,10 +150,12 @@ class ConceptTriageResult:
     concept_ref: str
     concept_id: str
     workstream_results: dict[str, WorkstreamResult] = field(default_factory=dict)
-    disposition: str = ""  # "accepted", "parked", "terminated", "investigate"
+    disposition: str = ""  # "accepted", "parked", "terminated", "investigate", "deferred"
     disposition_reason: str = ""
     policy_ref: str | None = None  # GP-NNN if program-constraint rejection
     decision_record: dict[str, Any] | None = None
+    triage_score: float = 0.0
+    rank: int | None = None
 
     @property
     def is_terminal(self) -> bool:
@@ -166,6 +168,7 @@ class TriageOutcome:
 
     concept_results: list[ConceptTriageResult] = field(default_factory=list)
     shortlist: list[str] = field(default_factory=list)  # concept_refs that proceed
+    ranking: list[dict[str, Any]] = field(default_factory=list)
     budget_exhausted: bool = False
     budget_exhaustion_reason: str = ""
     all_assessments: list[dict[str, Any]] = field(default_factory=list)
@@ -599,6 +602,88 @@ def build_triage_decision(
     return decision
 
 
+_EVIDENCE_STATUS_WEIGHTS: dict[str, float] = {
+    "supported": 2.0,
+    "mixed": 0.5,
+    "inconclusive": 0.5,
+    "limited": 0.5,
+    "not_assessed": 0.0,
+    "contradicted": -3.0,
+}
+
+
+def score_concept_result(cr: ConceptTriageResult) -> float:
+    """Compute a deterministic evidence-support score for portfolio ranking (#354).
+
+    Never auto-terminates concepts (Hard Constraint #4); only orders
+    non-terminal, non-parked candidates so a top-K shortlist cutoff is
+    reproducible and transparent.
+    """
+    score = 0.0
+    for ws_result in cr.workstream_results.values():
+        if ws_result.cancelled:
+            continue
+        for status in ws_result.evidence_statuses:
+            score += _EVIDENCE_STATUS_WEIGHTS.get(status, 0.0)
+        score -= float(len(ws_result.errors))
+    return round(score, 4)
+
+
+def rank_concepts(
+    concept_results: list[ConceptTriageResult],
+    *,
+    max_shortlist: int | None = None,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Rank eligible concepts and apply an optional top-K shortlist cutoff (#354).
+
+    Concepts beyond *max_shortlist* are marked ``disposition = "deferred"``
+    (never ``"terminated"``) so lead review remains authoritative.
+    """
+    if max_shortlist is not None and max_shortlist < 1:
+        raise ValueError(f"max_shortlist must be >= 1, got {max_shortlist!r}")
+
+    eligible = [
+        cr
+        for cr in concept_results
+        if not cr.is_terminal and cr.disposition != "parked"
+    ]
+    for cr in eligible:
+        cr.triage_score = score_concept_result(cr)
+
+    ranked = sorted(eligible, key=lambda c: (-c.triage_score, c.concept_ref))
+    shortlist: list[str] = []
+    ranking_table: list[dict[str, Any]] = []
+
+    for idx, cr in enumerate(ranked, start=1):
+        cr.rank = idx
+        in_shortlist = max_shortlist is None or idx <= max_shortlist
+        if in_shortlist:
+            shortlist.append(cr.concept_ref)
+        else:
+            if not cr.disposition:
+                cr.disposition = "deferred"
+            cutoff_note = (
+                f"Ranked #{idx} (score={cr.triage_score}); "
+                f"outside top-{max_shortlist} shortlist cutoff."
+            )
+            cr.disposition_reason = (
+                f"{cr.disposition_reason} {cutoff_note}".strip()
+                if cr.disposition_reason
+                else cutoff_note
+            )
+        ranking_table.append(
+            {
+                "rank": idx,
+                "concept_ref": cr.concept_ref,
+                "triage_score": cr.triage_score,
+                "shortlisted": in_shortlist,
+                "disposition": cr.disposition or "shortlisted",
+            }
+        )
+
+    return shortlist, ranking_table
+
+
 def evaluate_concept_portfolio(
     concept_results: list[ConceptTriageResult],
 ) -> list[ConceptTriageResult]:
@@ -701,6 +786,7 @@ def run_triage(
     query_terms_by_concept: dict[str, str] | None = None,
     project_root: str | None = None,
     accepted_concept_ref: str | None = None,
+    max_shortlist: int | None = None,
     runner: Any = None,
     cli: Any = None,
 ) -> TriageOutcome:
@@ -882,12 +968,11 @@ def run_triage(
                 )
                 outcome.all_decisions.append(cr.decision_record)
 
-    # Build shortlist from concepts with no terminal/parked disposition
-    outcome.shortlist = [
-        cr.concept_ref
-        for cr in outcome.concept_results
-        if not cr.is_terminal and cr.disposition != "parked"
-    ]
+    # Rank eligible concepts and apply optional top-K shortlist cutoff (#354)
+    outcome.shortlist, outcome.ranking = rank_concepts(
+        outcome.concept_results,
+        max_shortlist=max_shortlist,
+    )
 
     # --- Persist records to the control store ---
     #

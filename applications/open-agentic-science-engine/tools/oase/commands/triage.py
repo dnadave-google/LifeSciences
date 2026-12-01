@@ -103,6 +103,14 @@ def triage() -> None:
         "competing alternatives.  Omit to leave all concepts for lead review."
     ),
 )
+@click.option(
+    "--top-k",
+    "--max-shortlist",
+    "max_shortlist",
+    type=int,
+    default=None,
+    help="Maximum number of ranked concepts to include in the shortlist (unbounded if omitted).",
+)
 @out_option
 @output_options
 @pass_state
@@ -116,6 +124,7 @@ def run_cmd(
     structure_specs: tuple[str, ...],
     policy_paths: tuple[str, ...],
     accepted_concept_ref: str | None,
+    max_shortlist: int | None,
     out: str | None,
     as_json: bool,
     quiet: bool,
@@ -206,6 +215,7 @@ def run_cmd(
         query_terms_by_concept=query_terms_by_concept,
         project_root=project_root,
         accepted_concept_ref=accepted_concept_ref,
+        max_shortlist=max_shortlist,
         runner=CliRunner(),
         cli=oase_cli,
     )
@@ -219,6 +229,7 @@ def run_cmd(
         emit.data("budget_reason", outcome.budget_exhaustion_reason)
 
     emit.data("shortlist", outcome.shortlist)
+    emit.data("ranking", outcome.ranking)
 
     for cr in outcome.concept_results:
         emit.line(f"\n  Concept {cr.concept_ref}:")

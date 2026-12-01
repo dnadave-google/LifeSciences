@@ -154,7 +154,7 @@ def enforce_phase_two(group: click.Group) -> None:
             provenance.allow_overwrite_cross_wo(
                 bool(kwargs.pop("overwrite_cross_wo", False))
             )
-            http.forbid_network(
+            http.enforce_phase_two(
                 f"`{_group} {_name}` is phase 2: it reads what phase 1 wrote "
                 "and never queries an endpoint"
             )

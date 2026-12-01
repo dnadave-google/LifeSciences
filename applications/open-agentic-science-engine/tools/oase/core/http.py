@@ -201,6 +201,28 @@ def forbid_network(reason: str) -> None:
     _network_forbidden = reason
 
 
+def enforce_phase_two(
+    reason: str,
+    *,
+    strict_netns: bool | None = None,
+    unshare_bin: str | None = None,
+):
+    """Latch both in-process HTTP and OS-level Phase-2 network isolation.
+
+    Calls :func:`forbid_network` and delegates to
+    :func:`oase.core.netns.activate_phase_two_isolation`.
+    """
+    from . import netns
+
+    probe = netns.activate_phase_two_isolation(
+        reason,
+        strict=strict_netns,
+        unshare_bin=unshare_bin,
+    )
+    forbid_network(reason)
+    return probe
+
+
 def network_forbidden() -> str | None:
     return _network_forbidden
 

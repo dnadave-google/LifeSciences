@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 import click
+import yaml
 
 from ..common import (
     AppState,
@@ -62,7 +63,9 @@ def _utc_now() -> str:
 
 def _overall_verdict(checks: list[dict[str, Any]]) -> str:
     """Compute overall validation verdict from individual check results."""
-    non_skipped = [c for c in checks if c.get("status") != "skip"]
+    non_skipped = [
+        c for c in checks if c.get("status") not in ("skip", "not_evaluated")
+    ]
     if not non_skipped:
         return "fail"  # vacuous — nothing was validated
     if any(c.get("status") == "fail" for c in non_skipped):
@@ -257,10 +260,55 @@ def _has_artifacts_from_consumed_wos(
 # ---------------------------------------------------------------------------
 
 
+def verify_tool_output_exists(
+    project_root: Path,
+    artifact_class: str,
+    *,
+    wo_id: str | None = None,
+    expected_tool: str | None = None,
+    allow_untagged: bool = False,
+) -> tuple[bool, list[Path]]:
+    """Verify at least one Layer-0 artifact in *artifact_class* matches *wo_id* and *expected_tool*.
+
+    Hardens #352:
+    - When *expected_tool* is provided, only sidecars with
+      ``meta.get("tool") == expected_tool`` qualify.
+    - When *wo_id* is provided, sidecars with ``work_order_id is None`` (or
+      missing) do NOT match unless *allow_untagged* is explicitly ``True``.
+    - Untracked files with no covering sidecar never satisfy *wo_id* or
+      *expected_tool* scoping.
+
+    Returns ``(matched, artifacts)`` where *artifacts* is the list of
+    Layer-0 files found in the directory.
+    """
+    artifacts = _find_layer0_artifacts(project_root, artifact_class)
+    if not artifacts:
+        return False, []
+
+    if wo_id is None and expected_tool is None:
+        return True, artifacts
+
+    art_dir = artifacts[0].parent
+    sidecar_index, _, _other_wo_hashes = _build_sidecar_index(
+        art_dir,
+        project_root,
+        wo_id=wo_id,
+        expected_tool=expected_tool,
+        allow_untagged=allow_untagged,
+    )
+    for artifact_path in artifacts:
+        actual_sha = sha256_file(artifact_path)
+        if actual_sha in sidecar_index:
+            return True, artifacts
+    return False, artifacts
+
+
 def _check_deliverables_exist(
     project_root: Path,
     deliverables: dict[str, Any],
     wo_id: str | None = None,
+    *,
+    allow_untagged: bool = False,
 ) -> dict[str, Any]:
     """Check 1 — verify all declared deliverable files exist.
 
@@ -327,6 +375,7 @@ def _check_deliverables_exist(
                 if isinstance(entry, str)
                 else (entry.get("class") or entry.get("name") or str(entry))
             )
+            expected_tool = entry.get("tool") if isinstance(entry, dict) else None
             # Distinguish unknown class (toolchain bug) from empty results
             # (real scientific finding).  Issue #131 / #83 / #85.
             if not _is_known_artifact_class(artifact_class):
@@ -341,59 +390,50 @@ def _check_deliverables_exist(
                     }
                 )
                 continue
-            artifacts = _find_layer0_artifacts(project_root, artifact_class)
+            has_own_artifact, artifacts = verify_tool_output_exists(
+                project_root,
+                artifact_class,
+                wo_id=wo_id,
+                expected_tool=expected_tool,
+                allow_untagged=allow_untagged,
+            )
             if not artifacts:
                 missing.append(f"layer_0_classes/{artifact_class} (no artifacts found)")
                 continue
-            # WO scoping
-            if wo_id is not None:
+            # WO / tool scoping (#352)
+            if not has_own_artifact:
                 art_dir = artifacts[0].parent
-                sidecar_index, _, other_wo_hashes = _build_sidecar_index(
+                # Check consumes before failing (#87): if this class
+                # is declared in the WO's consumes block, artifacts
+                # from the consumed WO satisfy the deliverables check.
+                consumed_wo_ids = consumes_map.get(
+                    normalize_artifact_class(artifact_class), set()
+                )
+                if consumed_wo_ids and _has_artifacts_from_consumed_wos(
                     art_dir,
                     project_root,
-                    wo_id=wo_id,
+                    artifacts,
+                    consumed_wo_ids,
+                ):
+                    # Record the cross-WO satisfaction (#132).
+                    consumed_satisfied.append(
+                        {
+                            "class": artifact_class,
+                            "satisfied_by": sorted(consumed_wo_ids),
+                        }
+                    )
+                    cross_wo_citations.append(
+                        {
+                            "class": artifact_class,
+                            "from_work_orders": sorted(consumed_wo_ids),
+                        }
+                    )
+                    continue  # satisfied by consumption
+                tool_hint = f" and tool {expected_tool!r}" if expected_tool else ""
+                missing.append(
+                    f"layer_0_classes/{artifact_class} "
+                    f"(no artifacts attributed to this work order{tool_hint})"
                 )
-                has_own_artifact = False
-                for artifact_path in artifacts:
-                    actual_sha = sha256_file(artifact_path)
-                    if (
-                        actual_sha in other_wo_hashes
-                        and actual_sha not in sidecar_index
-                    ):
-                        continue
-                    has_own_artifact = True
-                    break
-                if not has_own_artifact:
-                    # Check consumes before failing (#87): if this class
-                    # is declared in the WO's consumes block, artifacts
-                    # from the consumed WO satisfy the deliverables check.
-                    consumed_wo_ids = consumes_map.get(
-                        normalize_artifact_class(artifact_class), set()
-                    )
-                    if consumed_wo_ids and _has_artifacts_from_consumed_wos(
-                        art_dir,
-                        project_root,
-                        artifacts,
-                        consumed_wo_ids,
-                    ):
-                        # Record the cross-WO satisfaction (#132).
-                        consumed_satisfied.append(
-                            {
-                                "class": artifact_class,
-                                "satisfied_by": sorted(consumed_wo_ids),
-                            }
-                        )
-                        cross_wo_citations.append(
-                            {
-                                "class": artifact_class,
-                                "from_work_orders": sorted(consumed_wo_ids),
-                            }
-                        )
-                        continue  # satisfied by consumption
-                    missing.append(
-                        f"layer_0_classes/{artifact_class} "
-                        "(no artifacts attributed to this work order)"
-                    )
 
     # --- Authorized classes: presence is optional, absence is not a failure ---
     # authorized_classes are NOT provenance-checked by the mechanical validator.
@@ -889,6 +929,9 @@ def _build_sidecar_index(
     art_dir: Path,
     project_root: Path,
     wo_id: str | None = None,
+    *,
+    expected_tool: str | None = None,
+    allow_untagged: bool = True,
 ) -> tuple[dict[str, Path], list[dict[str, str]], set[str]]:
     """Scan sidecar files in *art_dir* and build a hash index.
 
@@ -898,11 +941,12 @@ def _build_sidecar_index(
     maps each ``sha256`` listed in any sidecar's ``outputs[]`` to the
     sidecar path, *sidecar_issues* collects structural problems with
     sidecars themselves (invalid JSON, wrong shape, etc.), and
-    *other_wo_hashes* is the set of sha256 values from sidecars belonging
-    to a different work order (empty when *wo_id* is ``None``).
+    *other_wo_hashes* is the set of sha256 values from sidecars excluded
+    by *wo_id* or *expected_tool* filtering.
 
-    The index is built once per artifact-class directory so each sidecar
-    file is read at most once regardless of how many artifacts it covers.
+    When *allow_untagged* is ``False`` and *wo_id* is provided, sidecars
+    with missing or ``null`` ``work_order_id`` are excluded from *index*
+    and recorded in *other_wo_hashes* (#352).
 
     Symlinks are resolved and confined to *project_root* — a sidecar
     symlink targeting a file outside the project is silently skipped.
@@ -931,16 +975,30 @@ def _build_sidecar_index(
         if not isinstance(outputs, list):
             sidecar_issues.append({"sidecar": rel, "issue": "'outputs' is not a list"})
             continue
-        # WO scoping: skip records from other work orders.
-        sidecar_wo = data.get("work_order_id")
-        if wo_id is not None and sidecar_wo is not None and sidecar_wo != wo_id:
-            # This sidecar belongs to a different work order — still track its
-            # hashes so we can distinguish "other WO's artifact" from "genuinely
-            # missing provenance", but keep it out of the primary index.
+
+        # Tool scoping (#352): if expected_tool is specified, require exact match.
+        sidecar_tool = data.get("tool")
+        if expected_tool is not None and sidecar_tool != expected_tool:
             for entry in outputs:
                 if isinstance(entry, dict) and "sha256" in entry:
                     other_wo_hashes.add(entry["sha256"])
             continue
+
+        # WO scoping: skip records from other work orders (and untagged/null
+        # records when allow_untagged is False).
+        sidecar_wo = data.get("work_order_id")
+        if wo_id is not None:
+            if sidecar_wo is None:
+                if not allow_untagged:
+                    for entry in outputs:
+                        if isinstance(entry, dict) and "sha256" in entry:
+                            other_wo_hashes.add(entry["sha256"])
+                    continue
+            elif sidecar_wo != wo_id:
+                for entry in outputs:
+                    if isinstance(entry, dict) and "sha256" in entry:
+                        other_wo_hashes.add(entry["sha256"])
+                continue
         for entry in outputs:
             if isinstance(entry, dict) and "sha256" in entry:
                 index[entry["sha256"]] = child
@@ -1350,34 +1408,170 @@ def _check_relay_coverage(
     return result
 
 
+def _parse_semver(version_str: str) -> tuple[int, ...] | None:
+    """Parse a dotted numeric version string (e.g. '0.3.0') into an int tuple."""
+    m = re.match(r"^v?(\d+(?:\.\d+)*)", str(version_str).strip())
+    if not m:
+        return None
+    return tuple(int(part) for part in m.group(1).split("."))
+
+
 def _check_version_policy(
     project_root: Path,
+    deliverables: dict[str, Any] | None = None,
+    wo_id: str | None = None,
 ) -> dict[str, Any]:
-    """Check 7 — verify version policy compliance.
+    """Check 7 — verify version policy compliance against ``.oase/program.yaml`` (#350).
 
-    Today program.yaml does not exist, so skip is the expected result.
-    When program.yaml is added (deferred to a future program.yaml /
-    exemption-scope-configuration issue), this check will read version
-    requirements and verify cli_version/env_version in sidecars.
+    Looks up ``.oase/program.yaml`` first (falling back to ``program.yaml``).
+    Never emits a stub PASS:
+    - Missing file → ``skip``.
+    - Invalid YAML / unreadable → ``fail``.
+    - Present with no ``version_policy`` constraints → ``not_evaluated``.
+    - Present with ``version_policy`` constraints (``min_cli_version``,
+      ``allowed_env_versions``) → evaluates both ``CLI_VERSION`` and any
+      in-scope Layer-0 sidecars and returns ``pass`` or ``fail``.
     """
-    program_yaml = project_root / "program.yaml"
-    if not program_yaml.is_file():
+    candidates = [
+        project_root / ".oase" / "program.yaml",
+        project_root / "program.yaml",
+    ]
+    program_yaml = next((p for p in candidates if p.is_file()), None)
+    if program_yaml is None:
         return {
             "name": "version_policy",
             "result": "skip",
             "status": "skip",
             "kind": None,
-            "detail": "program.yaml not present — check deferred to a future program.yaml configuration issue",
+            "detail": "no program.yaml found under .oase/program.yaml or program.yaml",
         }
 
-    # Future: read version requirements and check against sidecars.
-    # For now, this is a placeholder for when program.yaml exists.
+    if not is_safe_to_open(program_yaml):
+        return {
+            "name": "version_policy",
+            "result": "fail",
+            "status": "fail",
+            "kind": "DATA_INTEGRITY",
+            "detail": f"refusing to read symlinked program.yaml: {program_yaml}",
+        }
+
+    try:
+        cfg = yaml.safe_load(program_yaml.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        return {
+            "name": "version_policy",
+            "result": "fail",
+            "status": "fail",
+            "kind": "DATA_INTEGRITY",
+            "detail": f"failed to parse {program_yaml.relative_to(project_root)}: {exc}",
+        }
+
+    if not isinstance(cfg, dict):
+        return {
+            "name": "version_policy",
+            "result": "fail",
+            "status": "fail",
+            "kind": "DATA_INTEGRITY",
+            "detail": f"{program_yaml.relative_to(project_root)} must be a YAML mapping",
+        }
+
+    policy = cfg.get("version_policy")
+    if not isinstance(policy, dict) or not any(
+        k in policy for k in ("min_cli_version", "allowed_env_versions")
+    ):
+        return {
+            "name": "version_policy",
+            "result": "not_evaluated",
+            "status": "not_evaluated",
+            "kind": "COMPLETENESS",
+            "detail": (
+                f"{program_yaml.relative_to(project_root)} present but declares "
+                "no version_policy constraints (min_cli_version / allowed_env_versions)"
+            ),
+        }
+
+    violations: list[str] = []
+    min_cli = policy.get("min_cli_version")
+    min_cli_tuple = _parse_semver(str(min_cli)) if min_cli is not None else None
+    cli_tuple = _parse_semver(CLI_VERSION)
+
+    if min_cli is not None:
+        if min_cli_tuple is None or cli_tuple is None:
+            violations.append(
+                f"invalid version format: min_cli_version={min_cli!r}, CLI_VERSION={CLI_VERSION!r}"
+            )
+        elif cli_tuple < min_cli_tuple:
+            violations.append(
+                f"active CLI version {CLI_VERSION} is below min_cli_version {min_cli}"
+            )
+
+    allowed_envs = policy.get("allowed_env_versions")
+    allowed_env_set = (
+        {str(v) for v in allowed_envs} if isinstance(allowed_envs, list) else None
+    )
+
+    sidecars_checked = 0
+    if deliverables and isinstance(deliverables.get("layer_0_classes"), list):
+        for artifact_class in deliverables["layer_0_classes"]:
+            rel_dir = ARTIFACT_DIRS.get(normalize_artifact_class(artifact_class))
+            if not rel_dir:
+                continue
+            art_dir = project_root / rel_dir
+            if not art_dir.is_dir():
+                continue
+            for child in sorted(art_dir.iterdir()):
+                if not child.is_file() or not _is_sidecar(child.name):
+                    continue
+                if not is_safe_to_open(child) or confine_path(project_root, child) is None:
+                    continue
+                try:
+                    sc = read_json(child, "provenance sidecar")
+                except ArtifactError:
+                    continue
+                if not isinstance(sc, dict):
+                    continue
+                if wo_id is not None and sc.get("work_order_id") not in (None, wo_id):
+                    continue
+                sidecars_checked += 1
+                rel_sc = str(child.relative_to(project_root))
+                if min_cli_tuple is not None and "cli_version" in sc:
+                    sc_cli_tuple = _parse_semver(str(sc["cli_version"]))
+                    if sc_cli_tuple is None or sc_cli_tuple < min_cli_tuple:
+                        violations.append(
+                            f"{rel_sc}: cli_version {sc['cli_version']!r} < min_cli_version {min_cli!r}"
+                        )
+                if allowed_env_set is not None and "env_version" in sc:
+                    if str(sc["env_version"]) not in allowed_env_set:
+                        violations.append(
+                            f"{rel_sc}: env_version {sc['env_version']!r} not in allowed_env_versions"
+                        )
+
+    detail: dict[str, Any] = {
+        "program_yaml": str(program_yaml.relative_to(project_root)),
+        "cli_version": CLI_VERSION,
+        "sidecars_checked": sidecars_checked,
+    }
+    if min_cli is not None:
+        detail["min_cli_version"] = str(min_cli)
+    if allowed_env_set is not None:
+        detail["allowed_env_versions"] = sorted(allowed_env_set)
+
+    if violations:
+        detail["violations"] = violations
+        return {
+            "name": "version_policy",
+            "result": "fail",
+            "status": "fail",
+            "kind": "COMPLETENESS",
+            "detail": detail,
+        }
+
     return {
         "name": "version_policy",
         "result": "pass",
         "status": "ok",
         "kind": "COMPLETENESS",
-        "detail": "program.yaml present; version policy check not yet implemented",
+        "detail": detail,
     }
 
 
@@ -1596,6 +1790,8 @@ def _extract_claimed_value(text_before_tag: str) -> float | None:
 def _check_source_tags_resolve(
     project_root: Path,
     deliverables: dict[str, Any],
+    *,
+    require_source_tags: bool | None = None,
 ) -> dict[str, Any]:
     """Check 9 — verify {source:} and {source-table:} tags resolve and match.
 
@@ -1682,12 +1878,33 @@ def _check_source_tags_resolve(
 
     # --- Aggregate ---
     if not sub_findings:
+        # Never return a vacuous PASS when zero {source:} tags were evaluated (#350).
+        required = (
+            require_source_tags
+            if require_source_tags is not None
+            else bool(
+                deliverables.get("layer_0_classes")
+                or deliverables.get("required_classes")
+            )
+        )
+        if required:
+            return {
+                "name": "source_tags_resolve",
+                "result": "fail",
+                "status": "fail",
+                "kind": "DATA_INTEGRITY",
+                "detail": (
+                    "zero {source:} tags found in findings despite declared "
+                    "Layer 0 deliverables"
+                ),
+                "sub_findings": [],
+            }
         return {
             "name": "source_tags_resolve",
-            "result": "pass",
-            "status": "ok",
+            "result": "not_evaluated",
+            "status": "not_evaluated",
             "kind": "DATA_INTEGRITY",
-            "detail": "no source tags found",
+            "detail": "no {source:} tags found — check not evaluated (0 tags)",
             "sub_findings": [],
         }
 
@@ -2164,7 +2381,7 @@ def _run_all_checks(
             _check_provenance_valid(project_root, deliverables, wo_id=wo_id),
             _check_analysis_citations(project_root, deliverables, wo_id=wo_id),
             _check_relay_coverage(project_root, deliverables, wo_id=wo_id),
-            _check_version_policy(project_root),
+            _check_version_policy(project_root, deliverables, wo_id=wo_id),
             _check_findings_integrity(project_root),
             _check_source_tags_resolve(project_root, deliverables),
             _check_unrecognized_json(project_root, deliverables, wo_id=wo_id),

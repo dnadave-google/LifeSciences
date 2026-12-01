@@ -930,15 +930,23 @@ def test_deliverables_exist_backward_compat_untagged() -> None:
         _write(genomics_dir / "EGFR.meta.json", json.dumps(sidecar))
 
         deliverables = {"layer_0_classes": ["genomics"]}
-        result = _check_deliverables_exist(root, deliverables, wo_id="WO-A")
+        # Default fail-closed (#352): untagged sidecar must NOT match WO-A
+        strict_result = _check_deliverables_exist(root, deliverables, wo_id="WO-A")
+        assert strict_result["result"] == "fail", (
+            f"Expected fail (untagged artifact rejected by default), got: {strict_result}"
+        )
 
+        # Explicit legacy opt-in allows untagged pre-#166 records
+        result = _check_deliverables_exist(
+            root, deliverables, wo_id="WO-A", allow_untagged=True
+        )
         assert result["result"] == "pass", (
-            f"Expected pass (untagged artifact), got: {result}"
+            f"Expected pass with allow_untagged=True, got: {result}"
         )
         assert result["status"] == "ok"
         assert result["kind"] == "COMPLETENESS"
         print(
-            "  PASS: untagged artifact counts toward deliverables_exist (backward compat)"
+            "  PASS: untagged artifact rejected by default and allowed with allow_untagged=True"
         )
 
 

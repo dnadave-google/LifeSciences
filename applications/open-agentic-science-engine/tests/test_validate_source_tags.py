@@ -51,15 +51,17 @@ def _make_deliverables(layer_1_paths: list[str]) -> dict:
 
 
 def test_no_source_tags() -> None:
-    """File with no source tags → pass/ok."""
+    """File with no source tags and no Layer-0 deliverables → not_evaluated (no vacuous pass)."""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         finding = root / "findings" / "report.md"
         _write(finding, "# Report\n\nNo source tags here.\n")
         deliverables = _make_deliverables(["findings/report.md"])
         result = _check_source_tags_resolve(root, deliverables)
-        assert result["result"] == "pass", f"expected pass, got {result['result']}"
-        assert result["status"] == "ok"
+        assert result["result"] == "not_evaluated", (
+            f"expected not_evaluated, got {result['result']}"
+        )
+        assert result["status"] == "not_evaluated"
         assert result["kind"] == "DATA_INTEGRITY"
         assert result["sub_findings"] == []
 
@@ -270,9 +272,9 @@ def test_code_fenced_tags_skipped() -> None:
         _write(finding, content)
         deliverables = _make_deliverables(["findings/report.md"])
         result = _check_source_tags_resolve(root, deliverables)
-        # The tag inside the code fence should be skipped → no tags found.
-        assert result["result"] == "pass"
-        assert result["status"] == "ok"
+        # The tag inside the code fence should be skipped → no tags found (not_evaluated).
+        assert result["result"] == "not_evaluated"
+        assert result["status"] == "not_evaluated"
         assert result["sub_findings"] == []
 
 
@@ -287,7 +289,7 @@ def test_inline_code_tags_skipped() -> None:
         _write(finding, content)
         deliverables = _make_deliverables(["findings/report.md"])
         result = _check_source_tags_resolve(root, deliverables)
-        assert result["result"] == "pass"
+        assert result["result"] == "not_evaluated"
         assert result["sub_findings"] == []
 
 

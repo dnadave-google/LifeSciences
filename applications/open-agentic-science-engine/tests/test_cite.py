@@ -1384,7 +1384,9 @@ def test_default_verify_skips_claim_check() -> None:
         )
         assert manifest["claim_check_enabled"] is False
         assert manifest["summary"]["unsupported"] == 0
-        assert manifest["summary"]["verified"] == 1
+        # Bare inline PMID without claimed title fails closed (#351/#352)
+        assert manifest["summary"]["unverified"] == 1
+        assert manifest["citations"][0]["reason"] == "title_unchecked"
         assert "claim_check" not in manifest["citations"][0]
     print("  PASS: default verify skips claim checking")
 

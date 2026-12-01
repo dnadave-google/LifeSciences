@@ -27,9 +27,13 @@ document (issue-22-design.md §3.1) for the rationale.
 
 from __future__ import annotations
 
+import fcntl
 import json
+import os
 import re
-from collections.abc import Callable
+import tempfile
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -96,6 +100,66 @@ def _control_path(project_root: Path, record_type: str) -> Path:
 
 
 _SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+@contextmanager
+def _control_lock(lock_path: Path) -> Iterator[None]:
+    """Acquire an exclusive advisory flock(2) lock on *lock_path*.
+
+    Creates parent directories if needed and refuses to open symlinks
+    via ``O_NOFOLLOW`` so concurrent agents cannot race on control-plane
+    records, event logs, or sequential ID allocation.
+    """
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if not is_safe_to_open(lock_path):
+        raise Refusal(
+            f"refusing to lock through symlink: {lock_path}",
+            detail="symlink exploitation guard",
+        )
+    flags = os.O_CREAT | os.O_RDWR
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(lock_path), flags, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Atomically write *content* to *path* using temp-file + fsync + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not is_safe_to_open(path):
+        raise Refusal(
+            f"refusing to write through symlink: {path}",
+            detail="symlink exploitation guard",
+        )
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def _record_path(project_root: Path, record_type: str, identifier: str) -> Path:
@@ -605,12 +669,10 @@ def write_record(
 
     path = _record_path(root, record_type, identifier)
     path.parent.mkdir(parents=True, exist_ok=True)
-    if not is_safe_to_open(path):
-        raise Refusal(
-            f"refusing to write through symlink: {path}",
-            detail="symlink exploitation guard",
-        )
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    lock_path = path.parent / ".lock"
+    payload = json.dumps(data, indent=2) + "\n"
+    with _control_lock(lock_path):
+        _atomic_write_text(path, payload)
     return path
 
 
@@ -680,8 +742,21 @@ def append_event(project_root: str | Path, event: dict[str, Any]) -> None:
         )
 
     line = json.dumps(event, separators=(",", ":")) + "\n"
-    with open(events_path, "a", encoding="utf-8") as f:
-        f.write(line)
+    lock_path = events_path.parent / ".events.lock"
+    with _control_lock(lock_path):
+        if not is_safe_to_open(events_path):
+            raise Refusal(
+                f"refusing to append through symlink: {events_path}",
+                detail="symlink exploitation guard",
+            )
+        flags = os.O_CREAT | os.O_WRONLY | os.O_APPEND
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(str(events_path), flags, 0o644)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(line)
+            f.flush()
+            os.fsync(f.fileno())
 
 
 # ---------------------------------------------------------------------------
@@ -732,7 +807,10 @@ def write_publish_state(project_root: str | Path, data: dict[str, Any]) -> Path:
     root = Path(project_root)
     path = root / CONTROL_DIR / _PUBLISH_STATE_FILE
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    lock_path = path.parent / ".publish-state.lock"
+    payload = json.dumps(data, indent=2) + "\n"
+    with _control_lock(lock_path):
+        _atomic_write_text(path, payload)
     return path
 
 
@@ -799,13 +877,26 @@ def next_id(project_root: str | Path, record_type: str) -> str:
             detail="supported types: work-order, run, assessment, decision, concept",
         )
 
-    if not directory.is_dir():
-        return f"{prefix}-001"
+    directory.mkdir(parents=True, exist_ok=True)
+    lock_path = directory / ".id.lock"
+    counter_path = directory / ".last_id"
 
-    max_num = 0
-    for path in directory.glob("*.json"):
-        m = pattern.match(path.stem)
-        if m:
-            max_num = max(max_num, int(m.group(1)))
+    with _control_lock(lock_path):
+        max_num = 0
+        for path in directory.glob("*.json"):
+            m = pattern.match(path.stem)
+            if m:
+                max_num = max(max_num, int(m.group(1)))
 
-    return f"{prefix}-{max_num + 1:03d}"
+        last_allocated = 0
+        if counter_path.is_file() and is_safe_to_open(counter_path):
+            try:
+                raw_counter = counter_path.read_text(encoding="utf-8").strip()
+                if raw_counter.isdigit():
+                    last_allocated = int(raw_counter)
+            except OSError:
+                pass
+
+        next_num = max(max_num, last_allocated) + 1
+        _atomic_write_text(counter_path, f"{next_num}\n")
+        return f"{prefix}-{next_num:03d}"

@@ -27,6 +27,7 @@ control records.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -96,6 +97,131 @@ NON_OVERRIDABLE_CHECKS: set[str] = {
     "deliverables_schema",
     "version_policy",
 }
+
+# ---------------------------------------------------------------------------
+# Role authority matrix (#348) — maps each target work-order state to the
+# set of caller roles authorized to perform transitions into that state.
+# Scientific acceptance/rejection requires independent lead/reviewer/human
+# authority; specialists and controllers cannot self-accept.
+# ---------------------------------------------------------------------------
+
+ROLE_AUTHORITY: dict[str, frozenset[str]] = {
+    "proposed": frozenset(
+        {"science-program-lead", "controller", "research-operations-controller", "human"}
+    ),
+    "committed": frozenset(
+        {"science-program-lead", "controller", "research-operations-controller", "human"}
+    ),
+    "queued": frozenset(
+        {"controller", "research-operations-controller", "science-program-lead", "human"}
+    ),
+    "in_progress": frozenset(
+        {
+            "specialist",
+            "controller",
+            "research-operations-controller",
+            "science-program-lead",
+            "human",
+        }
+    ),
+    "submitted": frozenset(
+        {
+            "specialist",
+            "controller",
+            "research-operations-controller",
+            "science-program-lead",
+            "human",
+        }
+    ),
+    "validation_failed": frozenset(
+        {"validator", "controller", "research-operations-controller", "human"}
+    ),
+    "mechanically_validated": frozenset(
+        {"validator", "controller", "research-operations-controller", "human"}
+    ),
+    "under_scientific_review": frozenset(
+        {
+            "scientific-reviewer",
+            "science-program-lead",
+            "controller",
+            "research-operations-controller",
+            "human",
+        }
+    ),
+    "scientifically_accepted": frozenset(
+        {"science-program-lead", "scientific-reviewer", "human"}
+    ),
+    "revision_requested": frozenset(
+        {"science-program-lead", "scientific-reviewer", "human"}
+    ),
+    "scientifically_rejected": frozenset(
+        {"science-program-lead", "scientific-reviewer", "human"}
+    ),
+    "blocked": frozenset(
+        {
+            "specialist",
+            "controller",
+            "research-operations-controller",
+            "science-program-lead",
+            "human",
+        }
+    ),
+    "cancelled": frozenset(
+        {"science-program-lead", "controller", "research-operations-controller", "human"}
+    ),
+}
+
+_SCIENTIFIC_AUTHORITY_STATES: frozenset[str] = frozenset(
+    {
+        "under_scientific_review",
+        "scientifically_accepted",
+        "revision_requested",
+        "scientifically_rejected",
+    }
+)
+
+
+def check_role_authority(
+    target_state: str,
+    caller_role: str | None,
+    *,
+    require_role: bool = True,
+) -> str | None:
+    """Verify *caller_role* is permitted by ``ROLE_AUTHORITY`` for *target_state*.
+
+    Fails closed with :class:`Refusal` when *caller_role* is missing (if
+    *require_role* is True or *target_state* is a scientific-authority state)
+    or is not in ``ROLE_AUTHORITY[target_state]``.
+    """
+    permitted = ROLE_AUTHORITY.get(target_state)
+    if permitted is None:
+        raise Refusal(
+            f"unknown target state {target_state!r} in ROLE_AUTHORITY",
+            detail=f"known states: {', '.join(sorted(ROLE_AUTHORITY))}",
+        )
+
+    normalized = caller_role.strip().lower() if isinstance(caller_role, str) else ""
+    if not normalized:
+        if require_role or target_state in _SCIENTIFIC_AUTHORITY_STATES:
+            raise Refusal(
+                f"unauthorized role: caller role is required to transition to {target_state!r}",
+                detail=f"permitted roles for {target_state!r}: {', '.join(sorted(permitted))}",
+                remedy=(
+                    "pass --role <role> or set OASE_ACTOR_ROLE to one of: "
+                    f"{', '.join(sorted(permitted))}"
+                ),
+            )
+        return None
+
+    if normalized not in permitted:
+        raise Refusal(
+            f"unauthorized role {normalized!r} cannot transition work order to {target_state!r}",
+            detail=f"permitted roles for {target_state!r}: {', '.join(sorted(permitted))}",
+            remedy=(
+                f"invoke this transition as an authorized role: {', '.join(sorted(permitted))}"
+            ),
+        )
+    return normalized
 
 
 # ---------------------------------------------------------------------------
@@ -232,6 +358,9 @@ def _log_transition(
     revision: int,
     from_state: str | None,
     to_state: str,
+    *,
+    actor: str | None = None,
+    detail: Any = None,
 ) -> None:
     """Append a ``workorder.transition`` event to the event log."""
     controlstore.append_event(
@@ -242,8 +371,8 @@ def _log_transition(
             "revision": revision,
             "from_state": from_state,
             "to_state": to_state,
-            "actor": None,
-            "detail": None,
+            "actor": actor,
+            "detail": detail,
         },
     )
 
@@ -683,24 +812,23 @@ def revise_cmd(
 # ---------------------------------------------------------------------------
 
 
-@workorder.command("transition")
-@click.argument("id", metavar="ID")
-@click.argument("target_state", metavar="TARGET-STATE")
-@output_options
-@pass_state
-def transition_cmd(
-    state: AppState,
-    id: str,
+def transition_workorder(
+    project_root: Path,
+    wo_id: str,
     target_state: str,
-    as_json: bool,
-    quiet: bool,
-) -> None:
-    """Transition a work order to a new state."""
-    emit = emitter(as_json, quiet)
-    project = state.project()
+    *,
+    caller_role: str | None = None,
+    require_role: bool = True,
+    detail: Any = None,
+) -> tuple[dict[str, Any], str, str]:
+    """Transition a work order to *target_state* with state-machine and role-authority guards.
 
+    Enforces ``ROLE_AUTHORITY`` (#348), failing closed with :class:`Refusal`
+    when *caller_role* is missing (when required) or unauthorized for
+    *target_state*.
+    """
     # Find the latest revision.
-    record = _find_latest_revision(project.root, id)
+    record = _find_latest_revision(project_root, wo_id)
     revision = record["revision"]
     current_state = record["state"]
 
@@ -730,7 +858,7 @@ def transition_cmd(
         raise Refusal(
             "cannot transition directly from 'submitted' to 'mechanically_validated'",
             detail=("this transition requires all 8 mechanical checks to pass"),
-            remedy=f"use `oase validate check {id}` instead",
+            remedy=f"use `oase validate check {wo_id}` instead",
         )
 
     # Guard: proposed → committed requires running the full commit
@@ -744,25 +872,85 @@ def transition_cmd(
                 "committing a work order requires content validation, "
                 "liability checks, and context snapshotting"
             ),
-            remedy=f"use `oase workorder commit {id}` instead",
+            remedy=f"use `oase workorder commit {wo_id}` instead",
         )
 
-    # Validate the transition.
+    # Validate the state transition first so illegal targets report
+    # state-machine errors cleanly.
     validate_transition("workorder", current_state, target_state)
+
+    # Enforce ROLE_AUTHORITY (#348).
+    authorized_role = check_role_authority(
+        target_state,
+        caller_role,
+        require_role=require_role,
+    )
 
     # Update state in the record.
     record["state"] = target_state
-    identifier = f"{id}-r{revision}"
-    controlstore.write_record(project.root, "work-order", identifier, record)
+    identifier = f"{wo_id}-r{revision}"
+    controlstore.write_record(project_root, "work-order", identifier, record)
 
     # Log the transition event.
-    _log_transition(project.root, id, revision, current_state, target_state)
+    _log_transition(
+        project_root,
+        wo_id,
+        revision,
+        current_state,
+        target_state,
+        actor=authorized_role,
+        detail=detail,
+    )
+
+    return record, current_state, target_state
+
+
+@workorder.command("transition")
+@click.argument("id", metavar="ID")
+@click.argument("target_state", metavar="TARGET-STATE")
+@click.option(
+    "--role",
+    "caller_role",
+    default=None,
+    help=(
+        "Caller role for ROLE_AUTHORITY enforcement "
+        "(falls back to OASE_ACTOR_ROLE; required for scientific review/acceptance states)."
+    ),
+)
+@output_options
+@pass_state
+def transition_cmd(
+    state: AppState,
+    id: str,
+    target_state: str,
+    caller_role: str | None,
+    as_json: bool,
+    quiet: bool,
+) -> None:
+    """Transition a work order to a new state."""
+    emit = emitter(as_json, quiet)
+    project = state.project()
+
+    effective_role = caller_role or os.environ.get("OASE_ACTOR_ROLE")
+    require_role = (
+        target_state in _SCIENTIFIC_AUTHORITY_STATES or effective_role is not None
+    )
+    record, current_state, new_state = transition_workorder(
+        project.root,
+        id,
+        target_state,
+        caller_role=effective_role,
+        require_role=require_role,
+    )
+    revision = record["revision"]
 
     emit.data("id", id)
     emit.data("revision", revision)
     emit.data("from_state", current_state)
-    emit.data("to_state", target_state)
-    emit.line(f"{id}: {current_state} → {target_state}")
+    emit.data("to_state", new_state)
+    if effective_role:
+        emit.data("role", effective_role.strip().lower())
+    emit.line(f"{id}: {current_state} → {new_state}")
     emit.flush()
 
 
@@ -1443,11 +1631,62 @@ def _list_latest_work_orders(project_root: Path) -> list[dict[str, Any]]:
     return sorted(by_id.values(), key=lambda r: r.get("id", ""))
 
 
+def _has_independent_phase2_validation(
+    project_root: Path,
+    wo_id: str,
+    revision: int,
+    *,
+    requested_role: str | None = None,
+) -> tuple[bool, dict[str, Any] | None, str]:
+    """Check whether an independent Phase-2 validation (``validate_2``) passed.
+
+    Prevents ``accept-all`` from promoting a work order to
+    ``scientifically_accepted`` on mechanical validation alone (#348).
+    """
+    records = controlstore.list_records(
+        project_root,
+        "validation",
+        filter_fn=lambda r: (
+            r.get("work_order_id") == wo_id
+            and r.get("work_order_revision") == revision
+        ),
+    )
+    allowed_roles = ROLE_AUTHORITY["scientifically_accepted"]
+    author_role = requested_role.strip().lower() if isinstance(requested_role, str) else ""
+
+    for rec in records:
+        is_phase2 = (
+            rec.get("phase") == "validate_2"
+            or rec.get("validation_phase") == "phase_2"
+            or rec.get("independent_review") is True
+        )
+        if not is_phase2:
+            continue
+        if rec.get("result") not in ("pass", "pass_with_warnings"):
+            continue
+        reviewer_role = str(
+            rec.get("reviewer_role") or rec.get("actor_role") or ""
+        ).strip().lower()
+        if reviewer_role not in allowed_roles:
+            continue
+        if author_role and reviewer_role == author_role:
+            continue
+        return True, rec, reviewer_role
+
+    return (
+        False,
+        None,
+        "missing passing independent Phase-2 validation (validate_2) record",
+    )
+
+
 def _try_accept_single(
     project_root: Path,
     record: dict[str, Any],
 ) -> dict[str, Any]:
-    """Attempt to walk a single work order through to scientifically_accepted.
+    """Attempt to walk a single work order through mechanical validation,
+    and promote to ``scientifically_accepted`` ONLY when an independent
+    Phase-2 validation (``validate_2``) record has passed (#348).
 
     Returns a result dict with keys: id, revision, outcome, detail, checks.
     Does NOT raise on failure — returns status for batch reporting.
@@ -1556,19 +1795,37 @@ def _try_accept_single(
 
         record = wo_record  # Updated by _perform_validation.
 
-    # At mechanically_validated — transition to scientifically_accepted.
-    validate_transition(
-        "workorder", "mechanically_validated", "scientifically_accepted"
-    )
-    record["state"] = "scientifically_accepted"
-    identifier = f"{wo_id}-r{revision}"
-    controlstore.write_record(project_root, "work-order", identifier, record)
-    _log_transition(
+    # At mechanically_validated — require independent Phase-2 validation
+    # (validate_2) before transitioning to scientifically_accepted (#348).
+    has_v2, v2_rec, reviewer_role_or_reason = _has_independent_phase2_validation(
         project_root,
         wo_id,
         revision,
-        "mechanically_validated",
+        requested_role=record.get("requested_role"),
+    )
+    if not has_v2:
+        return {
+            "id": wo_id,
+            "revision": revision,
+            "outcome": "pending_scientific_review",
+            "detail": (
+                "mechanically validated; cannot transition to scientifically_accepted "
+                f"without independent Phase-2 validation (validate_2): "
+                f"{reviewer_role_or_reason}"
+            ),
+            "checks": ran_checks,
+        }
+
+    transition_workorder(
+        project_root,
+        wo_id,
         "scientifically_accepted",
+        caller_role=reviewer_role_or_reason,
+        require_role=True,
+        detail={
+            "validate_2": True,
+            "validated_at": (v2_rec or {}).get("validated_at"),
+        },
     )
 
     has_warnings = any(c.get("result") == "warning" for c in ran_checks)
@@ -1633,12 +1890,16 @@ def accept_all_cmd(
         for r in results
         if r["outcome"] in ("pass", "pass_with_warnings", "already_accepted")
     )
+    pending_review_count = sum(
+        1 for r in results if r["outcome"] == "pending_scientific_review"
+    )
     failed_count = sum(1 for r in results if r["outcome"] == "fail")
     skipped_count = sum(1 for r in results if r["outcome"] == "skip")
 
     if as_json:
         emit.data("results", results)
         emit.data("accepted", accepted_count)
+        emit.data("pending_scientific_review", pending_review_count)
         emit.data("failed", failed_count)
         emit.data("skipped", skipped_count)
         emit.flush()
@@ -1662,6 +1923,10 @@ def accept_all_cmd(
             )
         elif outcome == "already_accepted":
             emit.line(f"  {wo_id:<10} PASS      → already accepted")
+        elif outcome == "pending_scientific_review":
+            emit.line(
+                f"  {wo_id:<10} MECH PASS → pending independent Phase-2 validation (validate_2)"
+            )
         elif outcome == "fail":
             detail = r.get("detail", [])
             if isinstance(detail, list) and detail:
@@ -1676,7 +1941,8 @@ def accept_all_cmd(
 
     emit.line("")
     emit.line(
-        f"Accepted: {accepted_count}  Failed: {failed_count}  Skipped: {skipped_count}"
+        f"Accepted: {accepted_count}  Pending review: {pending_review_count}  "
+        f"Failed: {failed_count}  Skipped: {skipped_count}"
     )
 
     if failed_count > 0:

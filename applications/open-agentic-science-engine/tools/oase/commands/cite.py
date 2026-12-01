@@ -614,7 +614,12 @@ def _extract_structured(
             if not raw:
                 continue
             kind, value = _classify(str(raw))
-            claimed_title = entry.get("title") or (raw if kind == "title" else None)
+            raw_claimed = entry.get("claimed_title") or entry.get("title")
+            claimed_title = (
+                raw_claimed.strip()
+                if isinstance(raw_claimed, str) and raw_claimed.strip()
+                else (str(raw) if kind == "title" else None)
+            )
             claim: str | None = None
             evidence_role: str | None = None
             claim_context: str | None = None
@@ -659,6 +664,34 @@ def _extract_structured(
     return results
 
 
+_MD_LINK_TITLE_RE = re.compile(r"\[([^\]]{10,300})\]\(([^)]+)\)")
+_QUOTED_TITLE_RE = re.compile(r'"([^"\n]{10,300})"')
+
+
+def _extract_nearby_title(text: str, start: int, end: int, raw_id: str) -> str | None:
+    """Extract a claimed title associated with an inline identifier match, if present."""
+    line_start = text.rfind("\n", 0, start) + 1
+    line_end = text.find("\n", end)
+    if line_end == -1:
+        line_end = len(text)
+    line = text[line_start:line_end]
+
+    # 1. Markdown link wrapping the matched identifier: [Title](https://doi.org/...)
+    for link_match in _MD_LINK_TITLE_RE.finditer(line):
+        link_text = link_match.group(1).strip()
+        link_target = link_match.group(2)
+        if raw_id in link_target and raw_id not in link_text and not link_text.startswith("http"):
+            return link_text
+
+    # 2. Quoted title on the same line: "Title of Paper" (PMID:12345678)
+    for q_match in _QUOTED_TITLE_RE.finditer(line):
+        candidate = q_match.group(1).strip().rstrip(".")
+        if candidate and raw_id not in candidate and "://" not in candidate:
+            return candidate
+
+    return None
+
+
 def _extract_regex(
     text: str,
     *,
@@ -682,7 +715,7 @@ def _extract_regex(
         for match in pattern.finditer(text):
             # Use the full match for classification context (e.g.
             # "PMID:12345678" keeps the prefix so _classify sees it).
-            full = match.group(0).rstrip(".,;:\"' ")
+            full = match.group(0).rstrip(".,;:\"' )")
             kind, value = _classify(full)
             base_key = _citation_cache_key(kind, value)
             within_total = max_claim_entries is None or claim_count < max_claim_entries
@@ -706,11 +739,14 @@ def _extract_regex(
             if claim is not None:
                 claim_count += 1
                 per_id_claims[base_key] += 1
+            claimed_title = _extract_nearby_title(
+                text, match.start(), match.end(), value
+            )
             entry: dict[str, Any] = {
                 "raw_id": full,
                 "kind": kind,
                 "normalised": value,
-                "claimed_title": None,
+                "claimed_title": claimed_title,
                 "claim": claim,
                 "evidence_role": None,
                 "claim_context": None,
@@ -1091,6 +1127,7 @@ def _classify_resolution(
             "reason": reason,
             "claimed_title": claimed_title,
             "resolved_title": None,
+            "title_match": "unspecified",
             "title_similarity": 0.0,
             "verified_via": result.get("url"),
             "url": None,
@@ -1106,6 +1143,7 @@ def _classify_resolution(
             "reason": "not_found",
             "claimed_title": claimed_title,
             "resolved_title": None,
+            "title_match": "unspecified",
             "title_similarity": 0.0,
             "verified_via": result.get("url"),
             "url": None,
@@ -1114,22 +1152,28 @@ def _classify_resolution(
 
     # Found — compare titles
     resolved_title = result.get("title")
+    has_claimed_title = isinstance(claimed_title, str) and bool(claimed_title.strip())
     similarity = _title_similarity(claimed_title, resolved_title)
 
-    # When no claimed title is available, we cannot do a title comparison.
-    # The ID resolved, so treat as verified-by-id.
-    if not claimed_title:
-        status = "verified"
-        reason = "ok"
+    # Fail closed when no claimed title is available (#351/#352): an ID
+    # that resolved without title concordance has NOT been title-verified
+    # and must never silently receive status="verified" or all_verified=True.
+    if not has_claimed_title:
+        status = "unverified"
+        reason = "title_unchecked"
+        title_match = "unspecified"
     elif similarity >= title_match_tolerance:
         status = "verified"
         reason = "ok"
+        title_match = "matched"
     elif similarity >= title_suspect_floor:
         status = "suspect-title-match"
         reason = "title_mismatch"
+        title_match = "suspect"
     else:
         status = "phantom"
         reason = "title_mismatch"
+        title_match = "mismatched"
 
     return {
         "id": result.get("id") or value,
@@ -1139,6 +1183,7 @@ def _classify_resolution(
         "reason": reason,
         "claimed_title": claimed_title,
         "resolved_title": resolved_title,
+        "title_match": title_match,
         "title_similarity": round(similarity, 4),
         "verified_via": result.get("url"),
         "url": result.get("url"),
@@ -1797,6 +1842,20 @@ def _apply_judge_outcome(
         record["reason"] = "claim_check_error"
 
 
+def _claim_check_eligible(record: dict[str, Any]) -> bool:
+    """Return True if a resolved record can proceed to --check-claims verification.
+
+    Allows title-verified records as well as resolved IDs whose only unverified
+    reason is ``title_unchecked`` (e.g. Hypex evidence entries or inline prose
+    IDs without a claimed title), while keeping phantom, suspect-title-match,
+    not-found, and network-error records fail-closed.
+    """
+    return record.get("status") == "verified" or (
+        record.get("status") == "unverified"
+        and record.get("reason") == "title_unchecked"
+    )
+
+
 def _evaluate_claim(
     citation: dict[str, Any],
     resolved_raw: dict[str, Any],
@@ -1824,7 +1883,7 @@ def _evaluate_claim(
     record["text_source"] = "none"
     record["claim_check"] = None
 
-    if record["status"] != "verified":
+    if not _claim_check_eligible(record):
         return
 
     if not claim:
@@ -2123,6 +2182,7 @@ def verify_cmd(
         )
         if check_claims:
             claim_val = citation.get("claim")
+            claim_eligible = _claim_check_eligible(record)
             claim_key = (
                 (
                     cache_key,
@@ -2130,7 +2190,7 @@ def verify_cmd(
                     citation.get("claim_context"),
                     citation.get("evidence_role"),
                 )
-                if record["status"] == "verified" and isinstance(claim_val, str)
+                if claim_eligible and isinstance(claim_val, str)
                 else None
             )
             if claim_key is not None and claim_key in claim_cache:
@@ -2139,7 +2199,7 @@ def verify_cmd(
                 if isinstance(cached.get("claim_check"), dict):
                     record["claim_check"] = dict(cached["claim_check"])
             elif (
-                record["status"] == "verified"
+                claim_eligible
                 and citation.get("claim_extraction_capped")
             ) or (claim_key is not None and claims_evaluated >= max_claims):
                 record["claim"] = (
@@ -2217,8 +2277,10 @@ def verify_cmd(
         and n_unverified == 0
     )
 
+    slug = _slug(file_path.stem)
     manifest = {
         "schema": "oase.citation-manifest.v1",
+        "target_id": slug,
         "target_file": file_path.name,
         "verified_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "verifier": f"oase-cite/{CLI_VERSION}",
@@ -2237,7 +2299,6 @@ def verify_cmd(
     }
 
     # Write outputs
-    slug = _slug(file_path.stem)
     manifest_path = target_dir / f"{slug}.citations.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
